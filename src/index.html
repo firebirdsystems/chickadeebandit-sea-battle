@@ -602,8 +602,22 @@ async function placeFleet(gameId) {
     notify('🚢 Fleet Ready!', `${g.opponent_name} placed their fleet. Your move, ${g.challenger_name}!`, g.challenger_id, gameId);
   }
 
+  signalMove(gameId);
   render();
   maybeStartWatching(gameId);
+}
+
+// Tell the other player's open game to reload (it listens for this event).
+function signalMove(gameId) {
+  fetch(EVENTS_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source_app_id: APP_ID,
+      type: 'sea-battle.move-fired',
+      payload: { gameId, actorId: me.id },
+    }),
+  }).catch(() => {});
 }
 
 async function fireAt(gameId, row, col) {
@@ -640,34 +654,10 @@ async function fireAt(gameId, row, col) {
   if (won) {
     notify('🏆 You Win!',  `You sank ${oppName}'s last ship!`, me.id, gameId);
     notify('💥 Game Over', `${me.name} sank your last ship. Better luck next time!`, oppId, gameId);
-    // Feed the leaderboard: a 1v1 game.completed result (winner = me, loser = opponent).
-    fetch(EVENTS_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        source_app_id: APP_ID,
-        type: 'game.completed',
-        subject_id: gameId,
-        payload: {
-          game_type: '1v1',
-          category_name: 'Sea Battle',
-          category_icon: '⚓',
-          winner_id: me.id,
-          loser_id: oppId,
-        },
-      }),
-    }).catch(() => {});
+    // The hub announces the result (game.completed) itself, from the shots it
+    // stored. Announced here too, every win counted twice on a leaderboard.
   } else {
-    // Signal the opponent via SSE that it's their turn
-    fetch(EVENTS_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        source_app_id: APP_ID,
-        type: 'sea-battle.move-fired',
-        payload: { gameId, actorId: me.id },
-      }),
-    }).catch(() => {});
+    signalMove(gameId);
     if (result === 'miss') {
       notify('🌊 Miss!', `${me.name} shot ${coord} and missed. Your turn!`, oppId, gameId);
     } else if (result === 'sunk') {
@@ -722,12 +712,15 @@ function opponentOnRoster(game) {
 
 function resign(gameId) {
   const departed = currentGame && currentGame.id === gameId && !opponentOnRoster(currentGame);
+  const unstarted = currentGame && currentGame.id === gameId && currentGame.status.startsWith('pending_');
   openModal(`
     <h3 style="margin-bottom:12px">${glyph('flag')} ${departed ? 'End Game?' : 'Resign Game?'}</h3>
     <p style="color:var(--muted);font-size:0.9rem;margin-bottom:20px">
       ${departed
         ? 'Your opponent is no longer in this household, so this game cannot be finished. Ending it closes the game with no winner.'
-        : 'This will end the game and hand victory to your opponent.'}
+        : unstarted
+          ? 'If both fleets are placed by the time you resign, your opponent wins. Otherwise, the game closes with no winner.'
+          : 'This will end the game and hand victory to your opponent.'}
     </p>
     <div class="modal-actions">
       <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
@@ -775,8 +768,9 @@ window.confirmResign = async function(gameId) {
     return;
   }
   const { winner_id, winner_name, resigned_by_id, updated_at } = await res.json();
-  currentGame = { ...g, status: 'complete', winner_id, winner_name, resigned_by_id, updated_at };
-  notify('🏳️ Victory by Resignation', `${me.name} resigned. You win!`, winner_id, gameId);
+  currentGame = { ...g, status: 'complete', current_turn_id: null, winner_id, winner_name, resigned_by_id, updated_at };
+  // A game that never started has no winner to tell.
+  if (winner_id) notify('🏳️ Victory by Resignation', `${me.name} resigned. You win!`, winner_id, gameId);
   stopWatching();
   render();
 };
@@ -1009,7 +1003,7 @@ function renderHome() {
     else if (g.status === 'challenger_turn' || g.status === 'opponent_turn')
       st = mine ? 'Your turn — fire!' : `Waiting for ${esc(opp)} to fire`;
     else
-      st = g.winner_id === me?.id ? `${glyph('trophy')} You won!` : `${esc(g.winner_name)} won`;
+      st = !g.winner_id ? 'Ended with no winner' : g.winner_id === me?.id ? `${glyph('trophy')} You won!` : `${esc(g.winner_name)} won`;
     const urgent = mine && g.status !== 'complete';
     return `
       <div class="game-card ${urgent ? 'urgent' : ''}" data-testid="game-card" data-game-id="${esc(g.id)}" onclick="openGame('${esc(g.id)}')">
@@ -1158,7 +1152,11 @@ function renderComplete() {
   // Closed with no winner because the opponent left the household.
   const abandoned = !!g.abandoned_at;
 
-  const bannerMsg = abandoned    ? `${esc(oppName)} is no longer in this household, so the game was ended with no winner.`
+  // Closed with no winner because it was called off before both fleets were placed.
+  const calledOff = !abandoned && !g.winner_id;
+
+  const bannerMsg = calledOff    ? 'This game was called off before it started, so there is no winner.'
+                  : abandoned    ? `${esc(oppName)} is no longer in this household, so the game was ended with no winner.`
                   : iResigned    ? `You resigned. ${esc(oppName)} wins.`
                   : oppResigned  ? `${esc(oppName)} resigned. You win!`
                   : iWon         ? `You sank ${esc(oppName)}'s entire fleet!`
@@ -1172,8 +1170,8 @@ function renderComplete() {
 
   document.getElementById('app').innerHTML = `<div class="stage">
     <button class="back" onclick="goHome()">‹ All Games</button>
-    <div class="banner ${!abandoned && iWon && !iResigned ? 'win' : 'lose'}">
-      <h2>${abandoned ? `${glyph('flag')} Game Ended` : iWon && !iResigned ? `${glyph('trophy')} Victory!` : iResigned ? `${glyph('flag')} Resigned` : `${glyph('anchor')} Defeated`}</h2>
+    <div class="banner ${!abandoned && !calledOff && iWon && !iResigned ? 'win' : 'lose'}">
+      <h2>${abandoned || calledOff ? `${glyph('flag')} Game Ended` : iWon && !iResigned ? `${glyph('trophy')} Victory!` : iResigned ? `${glyph('flag')} Resigned` : `${glyph('anchor')} Defeated`}</h2>
       <p>${bannerMsg}</p>
     </div>
     <div class="panels">
